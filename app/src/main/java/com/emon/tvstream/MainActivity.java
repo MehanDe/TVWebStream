@@ -2,20 +2,27 @@ package com.emon.tvstream;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Context;
 import android.content.SharedPreferences;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.InputType;
 import android.view.Gravity;
+import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
+import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -26,6 +33,7 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.GridLayout;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -34,17 +42,21 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * TVWebStream – Better UI + Strong Adblocker
+ * TVWebStream – Final updated version
  *
- * Focus:
- * - Cleaner, more modern home screen
- * - Larger, nicer tiles with better focus states
- * - Strong adblocker kept
- * - Pure WebView (you add your own sites)
+ * - Loading progress bar at the top
+ * - Stronger ad / tracker blocking
+ * - Better pop-up window blocking
+ * - Original tile navigation (uses assets/tile.js)
+ * - My Sites home screen
+ * - Remote Menu support
  */
 public class MainActivity extends Activity {
 
@@ -52,14 +64,15 @@ public class MainActivity extends Activity {
     private static final String KEY_LAST = "last";
     private static final String KEY_SITES = "sites";
     private static final String KEY_ADBLOCK = "adblock";
+    private static final String KEY_NAV = "nav";
 
-    // Stronger ad / tracker block list
     private static final String[] BLOCKED_HOSTS = {
             "doubleclick.net", "googlesyndication.com", "googleadservices.com",
             "googletagservices.com", "googletagmanager.com", "google-analytics.com",
             "adservice.google.com", "pagead2.googlesyndication.com",
             "tpc.googlesyndication.com", "googleads.g.doubleclick.net",
             "static.doubleclick.net", "ad.doubleclick.net",
+            "pagead2.googleadservices.com", "partner.googleadservices.com",
             "adnxs.com", "adsrvr.org", "adform.net", "advertising.com",
             "adsafeprotected.com", "adsymptotic.com", "adtechus.com",
             "adcolony.com", "admob.com", "amazon-adsystem.com",
@@ -68,8 +81,12 @@ public class MainActivity extends Activity {
             "adsterra.com", "juicyads.com", "trafficjunky.net", "clickadu.com",
             "hilltopads.net", "adcash.com", "a-ads.com", "admaven.com",
             "ad-maven.com", "richads.com", "onclickads.net", "popmyads.com",
-            "pushnative.com", "pushground.com", "monetag.com",
-            "profitablecpmrate.com", "adskeeper.com",
+            "pushnative.com", "pushground.com", "pushengage.com",
+            "monetag.com", "profitablecpmrate.com", "adskeeper.com",
+            "propellerclick.com", "bidvertiser.com", "adk2x.com",
+            "clickaine.com", "trafficfactory.biz", "adtng.com",
+            "popunder.net", "tsyndicate.com", "trafficstars.com",
+            "adthrive.com", "exosrv.com", "realsrv.com",
             "taboola.com", "outbrain.com", "mgid.com", "revcontent.com",
             "criteo.com", "criteo.net", "rubiconproject.com", "pubmatic.com",
             "openx.net", "smartadserver.com", "casalemedia.com",
@@ -78,30 +95,23 @@ public class MainActivity extends Activity {
             "connect.facebook.net", "facebook.net",
             "moatads.com", "moatpixel.com", "2mdn.net",
             "imasdk.googleapis.com", "pubads.g.doubleclick.net",
-            "securepubads.g.doubleclick.net", "tsyndicate.com",
-            "trafficstars.com", "adthrive.com"
+            "securepubads.g.doubleclick.net"
     };
 
     private static final String[] BLOCKED_PATH_KEYWORDS = {
             "/ads/", "/ad/", "/advert", "/banner", "/sponsor",
             "/popup", "/popunder", "/click", "/track", "/pixel",
-            "/beacon", "/analytics", "/gtm.js", "ads.js", "ad.js"
+            "/beacon", "/analytics", "/gtm.js", "ads.js", "ad.js",
+            "pop.js", "popunder", "onclick"
     };
 
     private static final String UA_DESKTOP =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
                     + "Chrome/130.0.0.0 Safari/537.36";
 
-    // Tile colors (nice dark palette)
     private static final int[] TILE_COLORS = {
-            0xFF1E3A8A, // blue
-            0xFF7C2D12, // brown/red
-            0xFF14532D, // green
-            0xFF581C87, // purple
-            0xFF831843, // pink
-            0xFF134E4A, // teal
-            0xFF3730A3, // indigo
-            0xFF9A3412  // orange
+            0xFF1E3A8A, 0xFF7C2D12, 0xFF14532D, 0xFF581C87,
+            0xFF831843, 0xFF134E4A, 0xFF3730A3, 0xFF9A3412
     };
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -109,18 +119,26 @@ public class MainActivity extends Activity {
     private SharedPreferences prefs;
     private FrameLayout root;
     private WebView webView;
+    private ProgressBar progressBar;
     private TextView menuButton;
+    private CursorView cursorView;
 
     private boolean adBlock = true;
+    private int navMode = 0;
+    private boolean tileBusy = false;
+    private String tileJs = "";
+    private float cx, cy;
+    private float density = 1f;
 
     private List<String[]> sites = new ArrayList<>();
+    private int currentSiteIndex = -1;
     private FrameLayout homeView;
     private GridLayout homeGrid;
     private boolean homeShown = false;
-    private float density = 1f;
 
     private View customView;
     private WebChromeClient.CustomViewCallback customCallback;
+    private WebChromeClient chromeClient;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -129,7 +147,12 @@ public class MainActivity extends Activity {
 
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         adBlock = prefs.getBoolean(KEY_ADBLOCK, true);
+        navMode = prefs.getInt(KEY_NAV, 0);
         density = getResources().getDisplayMetrics().density;
+        cx = getResources().getDisplayMetrics().widthPixels / 2f;
+        cy = getResources().getDisplayMetrics().heightPixels / 2f;
+
+        loadTileJs();
 
         root = new FrameLayout(this);
         root.setBackgroundColor(0xFF0B0B0F);
@@ -140,23 +163,36 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setupWebView();
 
-        // Floating menu button
+        // Loading progress bar
+        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(100);
+        progressBar.setProgress(0);
+        progressBar.setVisibility(View.GONE);
+        FrameLayout.LayoutParams pp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(5), Gravity.TOP);
+        root.addView(progressBar, pp);
+
         menuButton = new TextView(this);
-        menuButton.setText("☰  Menu");
+        menuButton.setText("Menu");
         menuButton.setTextColor(Color.WHITE);
         menuButton.setTextSize(15);
         menuButton.setTypeface(Typeface.DEFAULT_BOLD);
-        menuButton.setPadding(dp(18), dp(10), dp(18), dp(10));
+        menuButton.setPadding(dp(16), dp(10), dp(16), dp(10));
         GradientDrawable menuBg = new GradientDrawable();
-        menuBg.setCornerRadius(dp(24));
+        menuBg.setCornerRadius(dp(22));
         menuBg.setColor(0xCC111827);
         menuButton.setBackground(menuBg);
         menuButton.setOnClickListener(v -> showMenu());
         FrameLayout.LayoutParams mlp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.END);
-        mlp.setMargins(0, dp(20), dp(20), 0);
+        mlp.setMargins(0, dp(16), dp(16), 0);
         root.addView(menuButton, mlp);
+
+        cursorView = new CursorView(this);
+        root.addView(cursorView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        refreshCursorVisibility();
 
         buildHomeView();
         sites = loadSites();
@@ -164,12 +200,16 @@ public class MainActivity extends Activity {
         if (sites.isEmpty()) {
             promptForSite(-1, true);
         } else {
-            // Always start on home so user can choose
-            showHome();
+            String last = prefs.getString(KEY_LAST, null);
+            if (last != null) {
+                currentSiteIndex = indexForUrl(last);
+                webView.loadUrl(last);
+            } else {
+                currentSiteIndex = 0;
+                webView.loadUrl(sites.get(0)[1]);
+            }
         }
     }
-
-    // ── WebView ─────────────────────────────────────────────────────────────
 
     private void setupWebView() {
         WebSettings s = webView.getSettings();
@@ -193,11 +233,14 @@ public class MainActivity extends Activity {
         s.setGeolocationEnabled(false);
         s.setUserAgentString(UA_DESKTOP);
 
-        CookieManager.getInstance().setAcceptCookie(true);
-        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
+        CookieManager cm = CookieManager.getInstance();
+        cm.setAcceptCookie(true);
+        cm.setAcceptThirdPartyCookies(webView, true);
 
         webView.setBackgroundColor(Color.BLACK);
         webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        webView.setFocusable(true);
+        webView.setFocusableInTouchMode(true);
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
@@ -207,7 +250,6 @@ public class MainActivity extends Activity {
                 String host = request.getUrl().getHost();
                 if (host == null) return null;
                 host = host.toLowerCase();
-
                 if (isBlockedHost(host)) return emptyResponse();
                 for (String kw : BLOCKED_PATH_KEYWORDS) {
                     if (url.contains(kw)) return emptyResponse();
@@ -222,6 +264,21 @@ public class MainActivity extends Activity {
             }
 
             @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                progressBar.setProgress(0);
+                progressBar.setVisibility(View.VISIBLE);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                progressBar.setVisibility(View.GONE);
+                injectPopupBlocker();
+                if (!tileJs.isEmpty() && navMode == 0) {
+                    webView.evaluateJavascript(tileJs, null);
+                }
+            }
+
+            @Override
             public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
                 super.doUpdateVisitedHistory(view, url, isReload);
                 if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
@@ -230,7 +287,23 @@ public class MainActivity extends Activity {
             }
         });
 
-        webView.setWebChromeClient(new WebChromeClient() {
+        chromeClient = new WebChromeClient() {
+            @Override
+            public void onProgressChanged(WebView view, int newProgress) {
+                progressBar.setProgress(newProgress);
+                if (newProgress >= 100) {
+                    progressBar.setVisibility(View.GONE);
+                } else {
+                    progressBar.setVisibility(View.VISIBLE);
+                }
+            }
+
+            @Override
+            public boolean onCreateWindow(WebView view, boolean isDialog,
+                                          boolean isUserGesture, android.os.Message resultMsg) {
+                return false; // block pop-ups
+            }
+
             @Override
             public void onShowCustomView(View view, CustomViewCallback callback) {
                 if (customView != null) {
@@ -242,6 +315,8 @@ public class MainActivity extends Activity {
                 root.addView(view, new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
                 menuButton.setVisibility(View.GONE);
+                progressBar.setVisibility(View.GONE);
+                refreshCursorVisibility();
             }
 
             @Override
@@ -252,13 +327,19 @@ public class MainActivity extends Activity {
                 if (customCallback != null) customCallback.onCustomViewHidden();
                 customCallback = null;
                 menuButton.setVisibility(View.VISIBLE);
+                refreshCursorVisibility();
             }
-        });
+        };
+        webView.setWebChromeClient(chromeClient);
+    }
+
+    private void injectPopupBlocker() {
+        String js = "(function(){try{window.open=function(){return null;};window.showModalDialog=function(){return null;};}catch(e){}})();";
+        webView.evaluateJavascript(js, null);
     }
 
     private WebResourceResponse emptyResponse() {
-        return new WebResourceResponse("text/plain", "utf-8",
-                new ByteArrayInputStream(new byte[0]));
+        return new WebResourceResponse("text/plain", "utf-8", new ByteArrayInputStream(new byte[0]));
     }
 
     private boolean isBlockedHost(String host) {
@@ -268,7 +349,132 @@ public class MainActivity extends Activity {
         return false;
     }
 
-    // ── Better Home Screen ──────────────────────────────────────────────────
+    private void loadTileJs() {
+        try (InputStream in = getAssets().open("tile.js")) {
+            tileJs = readAll(in);
+        } catch (IOException ex) {
+            tileJs = "";
+        }
+    }
+
+    private String readAll(InputStream in) throws IOException {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int n;
+        while ((n = in.read(buf)) != -1) bos.write(buf, 0, n);
+        return bos.toString("UTF-8");
+    }
+
+    private void runTile(final String call, final ValueCallback<String> cb) {
+        final String guarded = "(window.__tvNav ? " + call + " : 'noinit')";
+        webView.evaluateJavascript(guarded, value -> {
+            if (value != null && value.contains("noinit") && !tileJs.isEmpty()) {
+                webView.evaluateJavascript(tileJs, x -> webView.evaluateJavascript(guarded, cb));
+            } else {
+                if (cb != null) cb.onReceiveValue(value);
+            }
+        });
+    }
+
+    private void tileMove(int keyCode) {
+        if (tileBusy) return;
+        String dir;
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_DPAD_UP: dir = "up"; break;
+            case KeyEvent.KEYCODE_DPAD_DOWN: dir = "down"; break;
+            case KeyEvent.KEYCODE_DPAD_LEFT: dir = "left"; break;
+            default: dir = "right"; break;
+        }
+        tileBusy = true;
+        handler.postDelayed(() -> tileBusy = false, 1200);
+        runTile("window.__tvNav('" + dir + "'," + root.getWidth() + ")", v -> tileBusy = false);
+    }
+
+    private void tileSelect() {
+        runTile("window.__tvSel(" + root.getWidth() + ")", value -> {
+            if (value == null) return;
+            String t = value.trim().replace("\"", "");
+            if (t.equals("null")) {
+                if (customView != null) {
+                    togglePlay();
+                    return;
+                }
+                runTile("window.__tvNav('start'," + root.getWidth() + ")", v -> {});
+                return;
+            }
+            if (!t.startsWith("[")) return;
+            try {
+                String[] p = t.substring(1, t.length() - 1).split(",");
+                tapAt(Float.parseFloat(p[0].trim()), Float.parseFloat(p[1].trim()));
+            } catch (Exception ignored) {}
+        });
+    }
+
+    private void refreshCursorVisibility() {
+        if (cursorView == null) return;
+        cursorView.setVisibility(navMode == 1 ? View.VISIBLE : View.GONE);
+        cursorView.invalidate();
+    }
+
+    private void moveCursor(int keyCode, int repeat) {
+        float step = (14 + Math.min(repeat, 30) * 5) * density;
+        int scrollStep = (int) (step * 2);
+        float edge = 64 * density;
+        int w = root.getWidth();
+        int h = root.getHeight();
+        if (w == 0 || h == 0) return;
+        float dx = 0, dy = 0;
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_DPAD_UP: dy = -step; break;
+            case KeyEvent.KEYCODE_DPAD_DOWN: dy = step; break;
+            case KeyEvent.KEYCODE_DPAD_LEFT: dx = -step; break;
+            case KeyEvent.KEYCODE_DPAD_RIGHT: dx = step; break;
+        }
+        float nx = cx + dx, ny = cy + dy;
+        cx = Math.max(0, Math.min(w - 1, nx));
+        cy = Math.max(0, Math.min(h - 1, ny));
+        cursorView.invalidate();
+        if (dy < 0 && ny < edge) scrollPage(0, -scrollStep);
+        else if (dy > 0 && ny > h - edge) scrollPage(0, scrollStep);
+        else if (dx < 0 && nx < edge) scrollPage(-scrollStep, 0);
+        else if (dx > 0 && nx > w - edge) scrollPage(scrollStep, 0);
+    }
+
+    private void scrollPage(int dxPx, int dyPx) {
+        String js = "(function(x,y,dx,dy,nw){var r=nw/window.innerWidth;dx=dx/r;dy=dy/r;"
+                + "function can(el){var cs=getComputedStyle(el);"
+                + "if(dy>0&&/(auto|scroll)/.test(cs.overflowY)&&el.scrollTop+el.clientHeight<el.scrollHeight-1)return true;"
+                + "if(dy<0&&/(auto|scroll)/.test(cs.overflowY)&&el.scrollTop>0)return true;"
+                + "if(dx>0&&/(auto|scroll)/.test(cs.overflowX)&&el.scrollLeft+el.clientWidth<el.scrollWidth-1)return true;"
+                + "if(dx<0&&/(auto|scroll)/.test(cs.overflowX)&&el.scrollLeft>0)return true;return false;}"
+                + "var el=document.elementFromPoint(x/r,y/r);"
+                + "while(el&&el!==document.documentElement){if(can(el)){el.scrollBy(dx,dy);return;}el=el.parentElement;}"
+                + "window.scrollBy(dx,dy);})(" + (int) cx + "," + (int) cy + "," + dxPx + "," + dyPx + "," + root.getWidth() + ");";
+        webView.evaluateJavascript(js, null);
+    }
+
+    private void clickAtCursor() { tapAt(cx, cy); }
+
+    private void tapAt(final float x, final float y) {
+        final View target = root;
+        final long downTime = SystemClock.uptimeMillis();
+        MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0);
+        down.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+        target.dispatchTouchEvent(down);
+        down.recycle();
+        handler.postDelayed(() -> {
+            long upTime = SystemClock.uptimeMillis();
+            MotionEvent up = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, x, y, 0);
+            up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            target.dispatchTouchEvent(up);
+            up.recycle();
+        }, 30);
+    }
+
+    private void togglePlay() {
+        webView.evaluateJavascript(
+                "(function(){var v=document.querySelector('video');if(v){v.paused?v.play():v.pause();}})();", null);
+    }
 
     private void buildHomeView() {
         homeView = new FrameLayout(this);
@@ -278,35 +484,27 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true);
-
         LinearLayout container = new LinearLayout(this);
         container.setOrientation(LinearLayout.VERTICAL);
         container.setPadding(dp(48), dp(40), dp(48), dp(60));
 
-        // Header
         TextView title = new TextView(this);
         title.setText("TV Stream");
         title.setTextColor(Color.WHITE);
-        title.setTextSize(34);
+        title.setTextSize(32);
         title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setPadding(0, 0, 0, dp(6));
         container.addView(title);
 
-        TextView subtitle = new TextView(this);
-        subtitle.setText("Choose a site  ·  Press MENU for options");
-        subtitle.setTextColor(0xFF9CA3AF);
-        subtitle.setTextSize(15);
-        subtitle.setPadding(0, 0, 0, dp(36));
-        container.addView(subtitle);
+        TextView sub = new TextView(this);
+        sub.setText("Choose a site  ·  Press MENU for options");
+        sub.setTextColor(0xFF9CA3AF);
+        sub.setTextSize(15);
+        sub.setPadding(0, dp(6), 0, dp(32));
+        container.addView(sub);
 
-        // Grid of tiles
         homeGrid = new GridLayout(this);
         homeGrid.setColumnCount(4);
-        homeGrid.setAlignmentMode(GridLayout.ALIGN_BOUNDS);
-        homeGrid.setUseDefaultMargins(false);
         container.addView(homeGrid);
-
         scroll.addView(container);
         homeView.addView(scroll);
     }
@@ -316,6 +514,7 @@ public class MainActivity extends Activity {
         webView.setVisibility(View.GONE);
         homeView.setVisibility(View.VISIBLE);
         homeShown = true;
+        progressBar.setVisibility(View.GONE);
         menuButton.bringToFront();
     }
 
@@ -327,192 +526,138 @@ public class MainActivity extends Activity {
 
     private void refreshHomeGrid() {
         homeGrid.removeAllViews();
-
         int columns = 4;
-        int screenWidth = getResources().getDisplayMetrics().widthPixels;
-        int horizontalPadding = dp(48) * 2;
-        int gap = dp(20);
-        int tileWidth = (screenWidth - horizontalPadding - (gap * (columns - 1))) / columns;
-        int tileHeight = (int) (tileWidth * 0.62f); // nice wide tile ratio
-
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int pad = dp(48) * 2;
+        int gap = dp(18);
+        int tileW = (screenW - pad - gap * (columns - 1)) / columns;
+        int tileH = (int) (tileW * 0.60f);
         for (int i = 0; i < sites.size(); i++) {
-            final int index = i;
-            String[] site = sites.get(i);
-            homeGrid.addView(createSiteTile(site[0], site[1], index, tileWidth, tileHeight, gap));
+            homeGrid.addView(createSiteTile(sites.get(i)[0], sites.get(i)[1], i, tileW, tileH, gap));
         }
-
-        // "+ Add Site" tile
-        homeGrid.addView(createAddTile(tileWidth, tileHeight, gap));
+        homeGrid.addView(createAddTile(tileW, tileH, gap));
     }
 
-    private View createSiteTile(String name, String url, int index, int width, int height, int gap) {
+    private View createSiteTile(String name, String url, int index, int w, int h, int gap) {
         FrameLayout tile = new FrameLayout(this);
         tile.setFocusable(true);
         tile.setClickable(true);
-
-        // Background
         GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(dp(16));
+        bg.setCornerRadius(dp(14));
         bg.setColor(TILE_COLORS[index % TILE_COLORS.length]);
         tile.setBackground(bg);
 
-        // Content
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         content.setGravity(Gravity.CENTER);
-        content.setPadding(dp(16), dp(16), dp(16), dp(16));
+        content.setPadding(dp(12), dp(12), dp(12), dp(12));
 
-        // Initial letter circle
         TextView letter = new TextView(this);
-        String initial = name.isEmpty() ? "?" : name.substring(0, 1).toUpperCase();
-        letter.setText(initial);
+        letter.setText(name.isEmpty() ? "?" : name.substring(0, 1).toUpperCase());
         letter.setTextColor(Color.WHITE);
-        letter.setTextSize(28);
+        letter.setTextSize(26);
         letter.setTypeface(Typeface.DEFAULT_BOLD);
         letter.setGravity(Gravity.CENTER);
         GradientDrawable circle = new GradientDrawable();
         circle.setShape(GradientDrawable.OVAL);
         circle.setColor(0x33FFFFFF);
         letter.setBackground(circle);
-        LinearLayout.LayoutParams lpLetter = new LinearLayout.LayoutParams(dp(56), dp(56));
-        lpLetter.bottomMargin = dp(12);
-        letter.setLayoutParams(lpLetter);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(52), dp(52));
+        lp.bottomMargin = dp(10);
+        letter.setLayoutParams(lp);
         content.addView(letter);
 
-        // Site name
         TextView title = new TextView(this);
         title.setText(name);
         title.setTextColor(Color.WHITE);
-        title.setTextSize(16);
+        title.setTextSize(15);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setGravity(Gravity.CENTER);
         title.setMaxLines(2);
         content.addView(title);
-
         tile.addView(content, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // Focus effect
-        tile.setOnFocusChangeListener((v, hasFocus) -> {
+        tile.setOnFocusChangeListener((v, focused) -> {
             GradientDrawable d = (GradientDrawable) v.getBackground();
-            if (hasFocus) {
-                d.setStroke(dp(4), 0xFF60A5FA);          // bright blue border
-                d.setColor(lightenColor(TILE_COLORS[index % TILE_COLORS.length]));
-                v.setScaleX(1.06f);
-                v.setScaleY(1.06f);
-                v.animate().scaleX(1.06f).scaleY(1.06f).setDuration(120).start();
+            if (focused) {
+                d.setStroke(dp(4), 0xFF60A5FA);
+                v.animate().scaleX(1.05f).scaleY(1.05f).setDuration(100).start();
             } else {
                 d.setStroke(0, Color.TRANSPARENT);
-                d.setColor(TILE_COLORS[index % TILE_COLORS.length]);
-                v.animate().scaleX(1f).scaleY(1f).setDuration(120).start();
+                v.animate().scaleX(1f).scaleY(1f).setDuration(100).start();
             }
         });
-
         tile.setOnClickListener(v -> {
+            currentSiteIndex = index;
             hideHome();
             webView.loadUrl(url);
         });
-
-        // Long press to edit
         tile.setOnLongClickListener(v -> {
             promptForSite(index, false);
             return true;
         });
-
         GridLayout.LayoutParams glp = new GridLayout.LayoutParams();
-        glp.width = width;
-        glp.height = height;
+        glp.width = w;
+        glp.height = h;
         glp.setMargins(0, 0, gap, gap);
         tile.setLayoutParams(glp);
-
         return tile;
     }
 
-    private View createAddTile(int width, int height, int gap) {
+    private View createAddTile(int w, int h, int gap) {
         FrameLayout tile = new FrameLayout(this);
         tile.setFocusable(true);
         tile.setClickable(true);
-
         GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(dp(16));
+        bg.setCornerRadius(dp(14));
         bg.setColor(0xFF1F2937);
         bg.setStroke(dp(2), 0xFF374151);
         tile.setBackground(bg);
-
         TextView plus = new TextView(this);
-        plus.setText("+");
+        plus.setText("+  Add Site");
         plus.setTextColor(0xFF9CA3AF);
-        plus.setTextSize(42);
+        plus.setTextSize(16);
         plus.setGravity(Gravity.CENTER);
         tile.addView(plus, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        TextView label = new TextView(this);
-        label.setText("Add Site");
-        label.setTextColor(0xFF9CA3AF);
-        label.setTextSize(14);
-        label.setGravity(Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM);
-        label.setPadding(0, 0, 0, dp(18));
-        tile.addView(label, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        tile.setOnFocusChangeListener((v, hasFocus) -> {
+        tile.setOnFocusChangeListener((v, focused) -> {
             GradientDrawable d = (GradientDrawable) v.getBackground();
-            if (hasFocus) {
+            if (focused) {
                 d.setStroke(dp(4), 0xFF60A5FA);
-                d.setColor(0xFF374151);
-                v.animate().scaleX(1.06f).scaleY(1.06f).setDuration(120).start();
+                v.animate().scaleX(1.05f).scaleY(1.05f).setDuration(100).start();
             } else {
                 d.setStroke(dp(2), 0xFF374151);
-                d.setColor(0xFF1F2937);
-                v.animate().scaleX(1f).scaleY(1f).setDuration(120).start();
+                v.animate().scaleX(1f).scaleY(1f).setDuration(100).start();
             }
         });
-
         tile.setOnClickListener(v -> promptForSite(-1, false));
-
         GridLayout.LayoutParams glp = new GridLayout.LayoutParams();
-        glp.width = width;
-        glp.height = height;
+        glp.width = w;
+        glp.height = h;
         glp.setMargins(0, 0, gap, gap);
         tile.setLayoutParams(glp);
-
         return tile;
     }
-
-    private int lightenColor(int color) {
-        int r = Math.min(255, ((color >> 16) & 0xFF) + 30);
-        int g = Math.min(255, ((color >> 8) & 0xFF) + 30);
-        int b = Math.min(255, (color & 0xFF) + 30);
-        return 0xFF000000 | (r << 16) | (g << 8) | b;
-    }
-
-    // ── Add / Edit Site ─────────────────────────────────────────────────────
 
     private void promptForSite(int editIndex, boolean firstRun) {
         LinearLayout layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
         layout.setPadding(dp(28), dp(12), dp(28), dp(8));
-
         final EditText nameInput = new EditText(this);
         nameInput.setHint("Site name");
         nameInput.setSingleLine(true);
-        nameInput.setTextSize(16);
         layout.addView(nameInput);
-
         final EditText urlInput = new EditText(this);
         urlInput.setHint("https://example.com");
         urlInput.setInputType(InputType.TYPE_TEXT_VARIATION_URI);
         urlInput.setSingleLine(true);
-        urlInput.setTextSize(16);
         layout.addView(urlInput);
-
         if (editIndex >= 0 && editIndex < sites.size()) {
             nameInput.setText(sites.get(editIndex)[0]);
             urlInput.setText(sites.get(editIndex)[1]);
         }
-
-        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+        AlertDialog.Builder b = new AlertDialog.Builder(this)
                 .setTitle(editIndex >= 0 ? "Edit Site" : "Add Site")
                 .setView(layout)
                 .setCancelable(!firstRun)
@@ -524,31 +669,31 @@ public class MainActivity extends Activity {
                         if (firstRun) promptForSite(-1, true);
                         return;
                     }
-                    if (!url.startsWith("http://") && !url.startsWith("https://")) {
-                        url = "https://" + url;
-                    }
-                    if (editIndex >= 0) {
-                        sites.set(editIndex, new String[]{name, url});
-                    } else {
-                        sites.add(new String[]{name, url});
-                    }
+                    if (!url.startsWith("http://") && !url.startsWith("https://")) url = "https://" + url;
+                    if (editIndex >= 0) sites.set(editIndex, new String[]{name, url});
+                    else sites.add(new String[]{name, url});
                     saveSites();
-                    showHome();
+                    if (firstRun) {
+                        currentSiteIndex = 0;
+                        webView.loadUrl(url);
+                    } else showHome();
                 });
-
         if (editIndex >= 0) {
-            builder.setNeutralButton("Delete", (d, w) -> {
+            b.setNeutralButton("Delete", (d, w) -> {
                 sites.remove(editIndex);
                 saveSites();
                 showHome();
             });
         }
+        if (!firstRun) b.setNegativeButton("Cancel", null);
+        b.show();
+    }
 
-        if (!firstRun) {
-            builder.setNegativeButton("Cancel", null);
+    private int indexForUrl(String url) {
+        for (int i = 0; i < sites.size(); i++) {
+            if (sites.get(i)[1].equals(url)) return i;
         }
-
-        builder.show();
+        return -1;
     }
 
     private List<String[]> loadSites() {
@@ -576,18 +721,22 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
     }
 
-    // ── Menu ────────────────────────────────────────────────────────────────
+    private String navName(int v) {
+        if (v == 1) return "Cursor";
+        if (v == 2) return "Off";
+        return "Tile";
+    }
 
     private void showMenu() {
-        final String[] items = {
+        String[] items = {
                 "My Sites",
                 "Add Site",
                 "Reload Page",
-                "Adblock: " + (adBlock ? "ON ✓" : "OFF"),
+                "Remote mode: " + navName(navMode) + " (tap to switch)",
+                "Adblock: " + (adBlock ? "ON" : "OFF") + " (tap to toggle)",
                 "Clear Cache",
                 "Exit"
         };
-
         new AlertDialog.Builder(this)
                 .setTitle("Menu")
                 .setItems(items, (d, which) -> {
@@ -596,54 +745,66 @@ public class MainActivity extends Activity {
                         case 1: promptForSite(-1, false); break;
                         case 2: webView.reload(); break;
                         case 3:
+                            navMode = (navMode + 1) % 3;
+                            prefs.edit().putInt(KEY_NAV, navMode).apply();
+                            refreshCursorVisibility();
+                            toast("Remote mode: " + navName(navMode));
+                            break;
+                        case 4:
                             adBlock = !adBlock;
                             prefs.edit().putBoolean(KEY_ADBLOCK, adBlock).apply();
                             toast("Adblock " + (adBlock ? "ON" : "OFF"));
                             break;
-                        case 4:
+                        case 5:
                             webView.clearCache(true);
                             webView.clearHistory();
                             toast("Cache cleared");
                             break;
-                        case 5: finish(); break;
+                        case 6: finish(); break;
                     }
-                })
-                .show();
+                }).show();
     }
-
-    // ── Keys ────────────────────────────────────────────────────────────────
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
-        if (e.getKeyCode() == KeyEvent.KEYCODE_MENU) {
-            if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0) {
-                showMenu();
-            }
+        int code = e.getKeyCode();
+        boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
+        if (code == KeyEvent.KEYCODE_MENU) {
+            if (down && e.getRepeatCount() == 0) showMenu();
             return true;
         }
-
         if (homeShown) return super.dispatchKeyEvent(e);
-
-        int code = e.getKeyCode();
         if (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
                 || code == KeyEvent.KEYCODE_MEDIA_PLAY
                 || code == KeyEvent.KEYCODE_MEDIA_PAUSE) {
-            if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0) {
-                webView.evaluateJavascript(
-                        "(function(){var v=document.querySelector('video');if(v){v.paused?v.play():v.pause();}})();",
-                        null);
-            }
+            if (down && e.getRepeatCount() == 0) togglePlay();
             return true;
         }
-
+        boolean isSelect = code == KeyEvent.KEYCODE_DPAD_CENTER
+                || code == KeyEvent.KEYCODE_ENTER
+                || code == KeyEvent.KEYCODE_NUMPAD_ENTER
+                || code == KeyEvent.KEYCODE_BUTTON_A;
+        boolean isDpad = code == KeyEvent.KEYCODE_DPAD_UP
+                || code == KeyEvent.KEYCODE_DPAD_DOWN
+                || code == KeyEvent.KEYCODE_DPAD_LEFT
+                || code == KeyEvent.KEYCODE_DPAD_RIGHT;
+        if (navMode == 0) {
+            if (isDpad) { if (down) tileMove(code); return true; }
+            if (isSelect) { if (down && e.getRepeatCount() == 0) tileSelect(); return true; }
+        } else if (navMode == 1) {
+            if (isDpad) { if (down) moveCursor(code, e.getRepeatCount()); return true; }
+            if (isSelect) { if (down && e.getRepeatCount() == 0) clickAtCursor(); return true; }
+        }
         return super.dispatchKeyEvent(e);
     }
 
     @Override
     public void onBackPressed() {
-        if (customView != null) return;
+        if (customView != null) {
+            if (chromeClient != null) chromeClient.onHideCustomView();
+            return;
+        }
         if (homeShown) {
-            // On home → confirm exit
             new AlertDialog.Builder(this)
                     .setTitle("Exit app?")
                     .setPositiveButton("Yes", (d, w) -> finish())
@@ -651,20 +812,31 @@ public class MainActivity extends Activity {
                     .show();
             return;
         }
-        if (webView.canGoBack()) {
-            webView.goBack();
-        } else {
-            showHome();
+        if (webView.canGoBack()) webView.goBack();
+        else showHome();
+    }
+
+    private class CursorView extends View {
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
+        CursorView(Context c) {
+            super(c);
+            setFocusable(false);
+            setClickable(false);
+            fill.setColor(Color.WHITE);
+            fill.setStyle(Paint.Style.FILL);
+            ring.setColor(Color.BLACK);
+            ring.setStyle(Paint.Style.STROKE);
+            ring.setStrokeWidth(3 * density);
+        }
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float r = 10 * density;
+            canvas.drawCircle(cx, cy, r, fill);
+            canvas.drawCircle(cx, cy, r, ring);
         }
     }
 
-    // ── Helpers ─────────────────────────────────────────────────────────────
-
-    private int dp(int v) {
-        return Math.round(v * density);
-    }
-
-    private void toast(String msg) {
-        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
-    }
+    private int dp(int v) { return Math.round(v * density); }
+    private void toast(String msg) { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show(); }
 }
